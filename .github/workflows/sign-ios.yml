@@ -70,10 +70,61 @@ jobs:
       CERT_ARCHIVE: aa1122.zip
       DYLIB_FILE: 空内容永久关闭版.dylib
       OUTPUT_IPA: ios.ipa
+      R2_PUBLIC_BASE: https://pub-1b3cd0ceef4949aba92604ef86a1dd04.r2.dev
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Clean previous workspace and verify disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf \
+            "$GITHUB_WORKSPACE/unpack" \
+            "$GITHUB_WORKSPACE/source.ipa" \
+            "$GITHUB_WORKSPACE/ios.ipa" \
+            "$GITHUB_WORKSPACE/ios.ipa.sha256" \
+            "$GITHUB_WORKSPACE/ios.plist" \
+            "$GITHUB_WORKSPACE/signing-material" \
+            "$GITHUB_WORKSPACE/profile.plist" \
+            "$GITHUB_WORKSPACE/entitlements.plist" \
+            "$GITHUB_WORKSPACE/signed-entitlements.plist" \
+            "$GITHUB_WORKSPACE/original-info.plist" \
+            "$RUNNER_TEMP/lief-venv" \
+            "$RUNNER_TEMP/ios-signing.keychain-db"
+          available_kb="$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR == 2 { print $4 }')"
+          if [[ -z "$available_kb" || "$available_kb" -lt 12582912 ]]; then
+            echo "::error::Signing requires at least 12 GiB of free runner disk space."
+            df -h "$GITHUB_WORKSPACE"
+            exit 1
+          fi
+          echo "Runner workspace is clean."
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Clean stale R2 multipart uploads
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET_NAME: sky
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$AWS_ACCESS_KEY_ID"
+          test -n "$AWS_SECRET_ACCESS_KEY"
+          test -n "$R2_ACCOUNT_ID"
+          R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          aws s3api list-multipart-uploads --bucket "$R2_BUCKET_NAME" --prefix ios.ipa \
+            --endpoint-url "$R2_ENDPOINT" \
+            --query "Uploads[?Key=='ios.ipa'].[Key,UploadId]" --output text |
+          while read -r key upload_id; do
+            [[ -n "$key" && -n "$upload_id" ]] || continue
+            aws s3api abort-multipart-upload --bucket "$R2_BUCKET_NAME" --key "$key" \
+              --upload-id "$upload_id" --endpoint-url "$R2_ENDPOINT"
+            echo "Aborted stale R2 multipart upload: $key ($upload_id)"
+          done
 
       - name: Verify repository inputs
         shell: bash
@@ -88,11 +139,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$IPA_URL" == *\?* ]]; then
+            DOWNLOAD_URL="${IPA_URL}&t=$(date +%s)"
+          else
+            DOWNLOAD_URL="${IPA_URL}?t=$(date +%s)"
+          fi
+          echo "Downloading source IPA from: $IPA_URL"
           curl --fail --location \
             --retry 5 --retry-all-errors --retry-delay 3 \
             --connect-timeout 30 \
             -H 'Cache-Control: no-cache' \
-            "$IPA_URL?t=$(date +%s)" \
+            "$DOWNLOAD_URL" \
             --output source.ipa
 
           python3 - <<'PY'
@@ -188,38 +245,9 @@ jobs:
           path = Path(os.environ["EXECUTABLE_PATH"])
           data = path.read_bytes()
 
-          patches = [
-              (
-                  bytes.fromhex("000020400000803F"),
-                  bytes.fromhex("000080400000803F"),
-                  "float constant",
-              ),
-              (
-                  bytes.fromhex(
-                      "68 74 74 70 73 3A 2F 2F "
-                      "25 73 2F 61 63 63 6F 75 "
-                      "6E 74 2F 61 75 74 68 2F "
-                      "6F 61 75 74 68 5F 72 65 "
-                      "64 69 72 65 63 74 00 4D "
-                      "6F 7A 69 6C 6C 61 2F 35 "
-                      "2E 30 20 28 69 50 68 6F "
-                      "6E 65 3B 20 43 50 55 20 "
-                      "69 50 68 6F 6E 65"
-                  ),
-                  bytes.fromhex(
-                      "68 74 74 70 73 3A 2F 2F "
-                      "6C 69 76 65 2E 72 61 64 "
-                      "69 61 6E 63 65 2E 74 68 "
-                      "61 74 67 61 6D 65 63 6F "
-                      "6D 70 61 6E 79 2E 63 6F "
-                      "6D 2F 61 63 63 6F 75 6E "
-                      "74 2F 61 75 74 68 2F 6F "
-                      "61 75 74 68 5F 72 65 64 "
-                      "69 72 65 63 74 00"
-                  ),
-                  "OAuth redirect URL",
-              ),
-          ]
+          # No replacement bytes are built into the repository.  Every patch
+          # comes from the five values supplied by the current customer job.
+          patches = []
 
           for index in range(1, 6):
               value = "".join(os.environ.get(f"HEX_PATCH_{index}", "").split())
@@ -550,11 +578,60 @@ jobs:
           test -n "$R2_ACCOUNT_ID"
           R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
           aws s3 cp "$OUTPUT_IPA" "s3://${R2_BUCKET_NAME}/ios.ipa" \
-            --endpoint-url "$R2_ENDPOINT" --no-progress
+            --endpoint-url "$R2_ENDPOINT" --no-progress \
+            --content-type application/octet-stream \
+            --content-disposition 'attachment; filename="ios.ipa"' \
+            --cache-control 'private, no-store, no-cache, max-age=0, must-revalidate'
           REMOTE_SIZE="$(aws s3api head-object --bucket "$R2_BUCKET_NAME" --key ios.ipa \
             --endpoint-url "$R2_ENDPOINT" --query ContentLength --output text)"
           test "$REMOTE_SIZE" = "$(stat -f%z "$OUTPUT_IPA")"
-          echo "Uploaded ios.ipa to R2 (${REMOTE_SIZE} bytes)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import plistlib
+          from pathlib import Path
+          from urllib.parse import quote
+
+          info_path = Path(os.environ["INFO_PLIST"])
+          with info_path.open("rb") as handle:
+              info = plistlib.load(handle)
+          ipa_path = Path(os.environ["OUTPUT_IPA"])
+          digest_state = hashlib.sha256()
+          with ipa_path.open("rb") as handle:
+              for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+                  digest_state.update(chunk)
+          digest = digest_state.hexdigest()
+          public_base = os.environ["R2_PUBLIC_BASE"].rstrip("/")
+          icon_url = f"{public_base}/sky.jpg"
+          package_url = f"{public_base}/ios.ipa?v={quote(digest[:20])}"
+          manifest = {
+              "items": [{
+                  "assets": [
+                      {"kind": "software-package", "url": package_url},
+                      {"kind": "display-image", "needs-shine": False, "url": icon_url},
+                      {"kind": "full-size-image", "needs-shine": False, "url": icon_url},
+                  ],
+                  "metadata": {
+                      "bundle-identifier": str(info.get("CFBundleIdentifier", "com.tgc.sky.ios")),
+                      "bundle-version": str(info.get("CFBundleVersion") or info.get("CFBundleShortVersionString") or "1"),
+                      "kind": "software",
+                      "subtitle": str(info.get("CFBundleIdentifier", "com.tgc.sky.ios")),
+                      "title": str(info.get("CFBundleDisplayName") or info.get("CFBundleName") or "Sky"),
+                  },
+              }],
+          }
+          with Path("ios.plist").open("wb") as handle:
+              plistlib.dump(manifest, handle, fmt=plistlib.FMT_XML, sort_keys=False)
+          print(f"Generated ios.plist for SHA-256 {digest}")
+          PY
+
+          aws s3 cp ios.plist "s3://${R2_BUCKET_NAME}/ios.plist" \
+            --endpoint-url "$R2_ENDPOINT" --no-progress \
+            --content-type application/xml \
+            --content-disposition 'inline; filename="ios.plist"' \
+            --cache-control 'private, no-store, no-cache, max-age=0, must-revalidate'
+          echo "Uploaded ios.ipa (${REMOTE_SIZE} bytes) and refreshed ios.plist" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Clean failed R2 multipart uploads
         if: failure()
