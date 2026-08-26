@@ -70,6 +70,8 @@ jobs:
       CERT_ARCHIVE: aa1122.zip
       DYLIB_FILE: 空内容永久关闭版.dylib
       OUTPUT_IPA: ios.ipa
+      ZSIGN_COMMIT: e803f870dc686e6161d00d9b22c425b8acdfacee
+      ZSIGN_BIN: ${{ github.workspace }}/.tools/zsign
       R2_PUBLIC_BASE: https://pub-1b3cd0ceef4949aba92604ef86a1dd04.r2.dev
 
     steps:
@@ -88,11 +90,10 @@ jobs:
             "$GITHUB_WORKSPACE/ios.plist" \
             "$GITHUB_WORKSPACE/signing-material" \
             "$GITHUB_WORKSPACE/profile.plist" \
-            "$GITHUB_WORKSPACE/entitlements.plist" \
             "$GITHUB_WORKSPACE/signed-entitlements.plist" \
             "$GITHUB_WORKSPACE/original-info.plist" \
-            "$RUNNER_TEMP/lief-venv" \
-            "$RUNNER_TEMP/ios-signing.keychain-db"
+            "$RUNNER_TEMP/zsign-src" \
+            "$RUNNER_TEMP/DisableBlank.dylib"
           available_kb="$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR == 2 { print $4 }')"
           if [[ -z "$available_kb" || "$available_kb" -lt 12582912 ]]; then
             echo "::error::Signing requires at least 12 GiB of free runner disk space."
@@ -134,6 +135,33 @@ jobs:
           test -f "$DYLIB_FILE"
           echo "Certificate archive: $CERT_ARCHIVE"
           echo "Injected dylib: $DYLIB_FILE"
+
+      - name: Restore zsign binary cache
+        id: zsign-cache
+        uses: actions/cache@v4
+        with:
+          path: .tools/zsign
+          key: zsign-${{ runner.os }}-${{ env.ZSIGN_COMMIT }}
+
+      - name: Build zsign
+        if: steps.zsign-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install pkg-config openssl@3
+          rm -rf "$RUNNER_TEMP/zsign-src"
+          git clone --filter=blob:none https://github.com/zhlynn/zsign.git "$RUNNER_TEMP/zsign-src"
+          git -C "$RUNNER_TEMP/zsign-src" checkout --detach "$ZSIGN_COMMIT"
+          make -C "$RUNNER_TEMP/zsign-src/build/macos" -j"$(sysctl -n hw.ncpu)"
+          mkdir -p "$(dirname "$ZSIGN_BIN")"
+          install -m 0755 "$RUNNER_TEMP/zsign-src/bin/zsign" "$ZSIGN_BIN"
+
+      - name: Verify zsign
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "$ZSIGN_BIN"
+          "$ZSIGN_BIN" --version
 
       - name: Download and extract source IPA
         shell: bash
@@ -316,51 +344,20 @@ jobs:
           print("Info.plist overrides verified")
           PY
 
-      - name: Inject dylib into main executable
+      - name: Prepare dylib for zsign injection
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/lief-venv"
-          "$RUNNER_TEMP/lief-venv/bin/python" -m pip install \
-            --disable-pip-version-check --no-input 'lief==0.17.6'
+          INJECT_DYLIB="$RUNNER_TEMP/DisableBlank.dylib"
+          cp "$DYLIB_FILE" "$INJECT_DYLIB"
+          chmod 755 "$INJECT_DYLIB"
+          test -s "$INJECT_DYLIB"
+          file "$INJECT_DYLIB" | grep -F 'Mach-O'
+          lipo -info "$INJECT_DYLIB"
+          echo "INJECT_DYLIB=$INJECT_DYLIB" >> "$GITHUB_ENV"
+          echo "zsign will inject and sign DisableBlank.dylib in one pass."
 
-          mkdir -p "$APP_PATH/Frameworks"
-          INJECTED_NAME="DisableBlank.dylib"
-          INJECTED_PATH="$APP_PATH/Frameworks/$INJECTED_NAME"
-          cp "$DYLIB_FILE" "$INJECTED_PATH"
-          chmod 755 "$INJECTED_PATH"
-          echo "INJECTED_PATH=$INJECTED_PATH" >> "$GITHUB_ENV"
-
-          "$RUNNER_TEMP/lief-venv/bin/python" - <<'PY'
-          import os
-          from pathlib import Path
-          import lief
-
-          executable = Path(os.environ["EXECUTABLE_PATH"])
-          load_path = "@executable_path/Frameworks/DisableBlank.dylib"
-          fat = lief.MachO.parse(str(executable), config=lief.MachO.ParserConfig.deep)
-          if fat is None or fat.size == 0:
-              raise SystemExit("Unable to parse the main Mach-O executable")
-
-          changed = 0
-          for binary in fat:
-              if binary.find_library(load_path) is None:
-                  if binary.add_library(load_path) is None:
-                      raise SystemExit(f"Unable to inject load command into {binary.header.cpu_type}")
-                  changed += 1
-
-          temporary = executable.with_suffix(executable.suffix + ".injected")
-          fat.write(str(temporary))
-          temporary.chmod(executable.stat().st_mode)
-          temporary.replace(executable)
-          print(f"Injected {load_path} into {changed} Mach-O slice(s)")
-          PY
-
-          otool -L "$EXECUTABLE_PATH" | grep -F '@executable_path/Frameworks/DisableBlank.dylib'
-          lipo -info "$EXECUTABLE_PATH"
-          lipo -info "$INJECTED_PATH"
-
-      - name: Import certificate and prepare provisioning profile
+      - name: Prepare certificate and provisioning profile for zsign
         shell: bash
         run: |
           set -euo pipefail
@@ -376,26 +373,10 @@ jobs:
           test -f "$PASSWORD_FILE"
           P12_PASSWORD="$(tr -d '\r\n' < "$PASSWORD_FILE")"
           test -n "$P12_PASSWORD"
-
-          KEYCHAIN_PATH="$RUNNER_TEMP/ios-signing.keychain-db"
-          KEYCHAIN_PASSWORD="$(uuidgen)"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security import "$P12_FILE" -k "$KEYCHAIN_PATH" -P "$P12_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security list-keychains -d user -s "$KEYCHAIN_PATH"
-
-          SIGNING_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(.*\)"/\1/p' | head -n 1)"
-          test -n "$SIGNING_IDENTITY"
-          echo "SIGNING_IDENTITY=$SIGNING_IDENTITY" >> "$GITHUB_ENV"
-          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
-
+          echo "::add-mask::$P12_PASSWORD"
           security cms -D -i "$PROFILE_FILE" > profile.plist
-          cp "$PROFILE_FILE" "$APP_PATH/embedded.mobileprovision"
 
           python3 - <<'PY'
-          import copy
           import datetime
           import os
           import plistlib
@@ -421,76 +402,51 @@ jobs:
 
           if current_bundle != profile_bundle and profile_bundle != "*":
               print(
-                  f"::warning::Personal profile targets {profile_bundle}, while the source "
-                  f"Bundle ID is {current_bundle}. Preserving the source Bundle ID as requested."
+                  f"::notice::Profile targets {profile_bundle}; source Bundle ID is "
+                  f"{current_bundle}. zsign will preserve the source Bundle ID and use "
+                  "the profile entitlements unchanged, matching the verified reference workflow."
               )
-
-          # Provisioning profiles commonly contain wildcard values.  codesign
-          # must receive concrete identifiers for the bundle being signed or the
-          # installed app can terminate immediately during launch validation.
-          entitlements = copy.deepcopy(profile_entitlements)
-          entitlements["application-identifier"] = f"{team_prefix}.{current_bundle}"
-
-          keychain_groups = entitlements.get("keychain-access-groups")
-          if isinstance(keychain_groups, list):
-              entitlements["keychain-access-groups"] = [
-                  f"{team_prefix}.{current_bundle}" if str(group).endswith(".*") else group
-                  for group in keychain_groups
-              ]
-
-          with open("entitlements.plist", "wb") as handle:
-              plistlib.dump(entitlements, handle, fmt=plistlib.FMT_XML, sort_keys=False)
-
           print("Profile:", profile.get("Name"))
           print("Profile expires:", expiration.isoformat())
           print("Bundle ID:", current_bundle)
-          print("Signing Team ID (from profile):", entitlements.get("com.apple.developer.team-identifier"))
-          print("Application identifier:", entitlements.get("application-identifier"))
+          print("Signing Team ID (from profile):", profile_entitlements.get("com.apple.developer.team-identifier"))
+          print("Profile application identifier:", app_id)
+          devices = profile.get("ProvisionedDevices")
+          print("Provisioned devices:", len(devices) if isinstance(devices, list) else 0)
+          print("Provisions all devices:", bool(profile.get("ProvisionsAllDevices")))
           PY
 
-          echo "Signing identity: $SIGNING_IDENTITY"
+          echo "P12_FILE=$P12_FILE" >> "$GITHUB_ENV"
+          echo "PROFILE_FILE=$PROFILE_FILE" >> "$GITHUB_ENV"
+          echo "P12_PASSWORD=$P12_PASSWORD" >> "$GITHUB_ENV"
+          echo "Certificate and original profile entitlements are ready for zsign."
 
       - name: Re-sign app bundle
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf "$APP_PATH/_CodeSignature"
-
-          # Preserve the original package tree.  Do not delete PlugIns, Watch,
-          # resources, or other payload content to make signing appear successful.
-
-          while IFS= read -r -d '' item; do
-            echo "Signing nested item: $item"
-            codesign --remove-signature "$item" 2>/dev/null || true
-            if [[ "$item" == *.appex ]]; then
-              codesign --force --sign "$SIGNING_IDENTITY" \
-                --keychain "$KEYCHAIN_PATH" \
-                --timestamp=none --generate-entitlement-der \
-                --preserve-metadata=identifier,entitlements \
-                "$item"
-            else
-              codesign --force --sign "$SIGNING_IDENTITY" \
-                --keychain "$KEYCHAIN_PATH" \
-                --timestamp=none --generate-entitlement-der \
-                "$item"
-            fi
-          done < <(find "$APP_PATH" -depth \( \
-            -type d -name '*.framework' -o \
-            -type d -name '*.appex' -o \
-            -type f -name '*.dylib' \
-          \) -print0)
-
-          codesign --force --sign "$SIGNING_IDENTITY" \
-            --keychain "$KEYCHAIN_PATH" \
-            --timestamp=none --generate-entitlement-der \
-            --entitlements entitlements.plist \
+          rm -f "$OUTPUT_IPA"
+          "$ZSIGN_BIN" \
+            -f \
+            -k "$P12_FILE" \
+            -p "$P12_PASSWORD" \
+            -m "$PROFILE_FILE" \
+            -l "$INJECT_DYLIB" \
+            -z 1 \
+            -o "$OUTPUT_IPA" \
             "$APP_PATH"
 
+          test -s "$OUTPUT_IPA"
+          INJECTED_PATH="$(find "$APP_PATH" -type f -name 'DisableBlank.dylib' -print -quit)"
+          test -n "$INJECTED_PATH"
+          test -s "$INJECTED_PATH"
+          otool -L "$EXECUTABLE_PATH" | grep -F 'DisableBlank.dylib'
           codesign --verify --strict --verbose=2 "$INJECTED_PATH"
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
           codesign -d --verbose=4 "$APP_PATH"
           codesign -d --entitlements :- "$APP_PATH" > signed-entitlements.plist 2>/dev/null
           test -s signed-entitlements.plist
+          test -s "$APP_PATH/embedded.mobileprovision"
 
           python3 - <<'PY'
           import os
@@ -501,6 +457,8 @@ jobs:
               info = plistlib.load(handle)
           with Path("original-info.plist").open("rb") as handle:
               original = plistlib.load(handle)
+          with Path("profile.plist").open("rb") as handle:
+              profile = plistlib.load(handle)
           with Path("signed-entitlements.plist").open("rb") as handle:
               signed_entitlements = plistlib.load(handle)
 
@@ -512,6 +470,13 @@ jobs:
               )
 
           signed_app_id = str(signed_entitlements.get("application-identifier", ""))
+          expected_app_id = str(
+              profile.get("Entitlements", {}).get("application-identifier", "")
+          )
+          if not expected_app_id or signed_app_id != expected_app_id:
+              raise SystemExit(
+                  f"zsign entitlement mismatch: {signed_app_id} != {expected_app_id}"
+              )
           signed_team = str(
               signed_entitlements.get("com.apple.developer.team-identifier", "")
           )
@@ -521,10 +486,10 @@ jobs:
                   raise SystemExit(f"Final {key} changed unexpectedly")
 
           print("Final Bundle ID:", actual_bundle)
-          print("Final application identifier:", signed_app_id)
+          print("Profile application identifier preserved by zsign:", signed_app_id)
           print("Final signing Team ID:", signed_team or "not present")
           print("App/team display metadata preserved")
-          print("Injected dylib and complete app signatures verified")
+          print("zsign injected dylib and complete app signatures verified")
           PY
 
           if otool -l "$EXECUTABLE_PATH" | awk '$1 == "cryptid" && $2 != 0 { encrypted = 1 } END { exit encrypted ? 0 : 1 }'; then
@@ -537,12 +502,49 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rm -f "$OUTPUT_IPA"
-          (
-            cd unpack
-            ditto -c -k --sequesterRsrc --keepParent Payload "../$OUTPUT_IPA"
-          )
           test -s "$OUTPUT_IPA"
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          ipa = Path("ios.ipa")
+          with ZipFile(ipa) as archive:
+              info_paths = [
+                  name for name in archive.namelist()
+                  if name.startswith("Payload/")
+                  and name.count("/") == 2
+                  and name.endswith(".app/Info.plist")
+              ]
+              if len(info_paths) != 1:
+                  raise SystemExit(f"Expected one root app Info.plist, found {len(info_paths)}")
+              info_path = info_paths[0]
+              app_root = info_path.rsplit("/", 1)[0] + "/"
+              info = plistlib.loads(archive.read(info_path))
+              dylibs = [
+                  name for name in archive.namelist()
+                  if name.startswith(app_root) and name.endswith("/DisableBlank.dylib")
+              ]
+              if not dylibs:
+                  raise SystemExit("zsign output has no injected DisableBlank.dylib")
+              if app_root + "embedded.mobileprovision" not in archive.namelist():
+                  raise SystemExit("zsign output has no embedded.mobileprovision")
+
+          with Path("original-info.plist").open("rb") as handle:
+              original = plistlib.load(handle)
+          expected_bundle = str(original.get("CFBundleIdentifier", ""))
+          actual_bundle = str(info.get("CFBundleIdentifier", ""))
+          if not expected_bundle or actual_bundle != expected_bundle:
+              raise SystemExit(
+                  f"Packaged Bundle ID changed unexpectedly: {actual_bundle} != {expected_bundle}"
+              )
+          for key in ("CFBundleDisplayName", "CFBundleName", "TeamName"):
+              if key in original and info.get(key) != original[key]:
+                  raise SystemExit(f"Packaged {key} changed unexpectedly")
+          print(f"Verified zsign IPA: {ipa.stat().st_size} bytes")
+          print("Packaged Bundle ID:", actual_bundle)
+          print("Injected dylib:", dylibs[0])
+          PY
           shasum -a 256 "$OUTPUT_IPA" | tee "$OUTPUT_IPA.sha256"
           ls -lh "$OUTPUT_IPA" "$OUTPUT_IPA.sha256"
 
@@ -555,6 +557,7 @@ jobs:
             else
               echo '- SkyServerHostname: preserved from source IPA'
             fi
+            echo '- Signing engine: `zsign` (profile entitlements preserved)'
             echo '- Injected: `DisableBlank.dylib`'
             echo "- Output: $OUTPUT_IPA"
             echo
@@ -659,10 +662,9 @@ jobs:
             echo "Aborted incomplete R2 upload: $key ($upload_id)"
           done
 
-      - name: Remove temporary keychain
+      - name: Remove temporary signing material
         if: always()
         shell: bash
         run: |
-          if [[ -n "${KEYCHAIN_PATH:-}" ]]; then
-            security delete-keychain "$KEYCHAIN_PATH" || true
-          fi
+          rm -rf signing-material profile.plist signed-entitlements.plist
+          rm -f "$RUNNER_TEMP/DisableBlank.dylib"
