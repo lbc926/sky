@@ -186,10 +186,23 @@ jobs:
 
       - name: Build zsign
         if: steps.zsign-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 10
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
         shell: bash
         run: |
           set -euo pipefail
-          brew install pkg-config openssl@3
+          if ! command -v pkg-config >/dev/null 2>&1; then
+            brew install pkg-config
+          fi
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          if [[ ! -f "$OPENSSL_PREFIX/include/openssl/ssl.h" ]]; then
+            brew install openssl@3
+            OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          fi
+          export PKG_CONFIG_PATH="$OPENSSL_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          pkg-config --modversion openssl
           rm -rf "$RUNNER_TEMP/zsign-src"
           git clone --filter=blob:none https://github.com/zhlynn/zsign.git "$RUNNER_TEMP/zsign-src"
           git -C "$RUNNER_TEMP/zsign-src" checkout --detach "$ZSIGN_COMMIT"
