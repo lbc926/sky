@@ -1,0 +1,126 @@
+name: Replace R2 sky.ipa from installation download
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sign-ios-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  replace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install S3 SDK
+        run: python -m pip install --disable-pip-version-check boto3
+      - name: Download, verify and replace only sky.ipa
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import plistlib
+          import subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from zipfile import ZipFile
+
+          import boto3
+          from botocore.config import Config
+
+          manifest_url = 'https://sqi.pages.dev/m/sk.ipa.plist?t=1797387603361'
+          expected_size = 2288135559
+          expected_sha = '752298ecff8ccabf9e114b740c341b54d06819f7c2df1e8e9af07def42826562'
+          expected_source_etag = '"f40f1e73712913c55b21f4eb0ebe96ef-273"'
+          expected_target_etag = '"4743387b3086249214f03dea36d8c3a6-35"'
+          expected_bundle = 'com.tgc.sky.ios'
+          package_path = Path('replacement.ipa')
+
+          def curl(*args):
+              return subprocess.run(['curl', '--fail', '--silent', '--show-error', '--location',
+                                     '--proto', '=https', '--proto-redir', '=https',
+                                     '--connect-timeout', '30', '--retry', '5', '--retry-all-errors',
+                                     '--retry-delay', '3', *args], check=True, capture_output=True)
+
+          manifest = plistlib.loads(curl('--max-time', '60', '--max-filesize', '32768', manifest_url).stdout)
+          item = manifest['items'][0]
+          package_url = next(asset['url'] for asset in item['assets'] if asset['kind'] == 'software-package')
+          if urlsplit(package_url).scheme != 'https' or urlsplit(package_url).hostname != 'sqi.pages.dev':
+              raise SystemExit('Unexpected installation download URL; no R2 objects changed')
+          print('Downloading installation IPA from ' + package_url, flush=True)
+          curl('--max-time', '1800', '--max-filesize', str(expected_size),
+               '--output', str(package_path), package_url)
+          if package_path.stat().st_size != expected_size:
+              raise SystemExit('Downloaded size changed; no R2 objects changed')
+          digest = hashlib.sha256()
+          with package_path.open('rb') as handle:
+              for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b''):
+                  digest.update(chunk)
+          actual_sha = digest.hexdigest()
+          if actual_sha != expected_sha:
+              raise SystemExit('Downloaded content changed; no R2 objects changed')
+          with ZipFile(package_path) as archive:
+              infos = [entry for entry in archive.infolist()
+                       if entry.filename.startswith('Payload/') and entry.filename.count('/') == 2
+                       and entry.filename.endswith('.app/Info.plist')]
+              if len(infos) != 1 or infos[0].file_size > 16 * 1024 * 1024:
+                  raise SystemExit('Invalid root Info.plist; no R2 objects changed')
+              info = plistlib.loads(archive.read(infos[0]))
+          if info.get('CFBundleIdentifier') != expected_bundle:
+              raise SystemExit('Downloaded IPA bundle mismatch; no R2 objects changed')
+          if item['metadata']['bundle-identifier'] != expected_bundle:
+              raise SystemExit('Manifest bundle mismatch; no R2 objects changed')
+          if str(item['metadata']['bundle-version']) != str(info['CFBundleVersion']):
+              raise SystemExit('Manifest and IPA version mismatch; no R2 objects changed')
+          print(f'Download verified: {expected_size} bytes, SHA-256 {actual_sha}, bundle {expected_bundle}', flush=True)
+
+          s3 = boto3.client('s3', region_name='auto',
+                            endpoint_url=f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com",
+                            config=Config(signature_version='s3v4', retries={'max_attempts': 5, 'mode': 'standard'}))
+          source = s3.head_object(Bucket='sky', Key='ios.ipa')
+          target = s3.head_object(Bucket='sky', Key='sky.ipa')
+          if source['ETag'] != expected_source_etag or source['ContentLength'] != expected_size:
+              raise SystemExit('R2 reference changed; no R2 objects changed')
+          if target['ETag'] != expected_target_etag:
+              raise SystemExit('R2 sky.ipa was updated by another client; refusing to overwrite it')
+
+          def protect_destination(request, **kwargs):
+              request.headers['cf-copy-destination-if-match'] = expected_target_etag
+
+          s3.meta.events.register('before-sign.s3.CopyObject', protect_destination)
+          metadata = dict(target.get('Metadata', {}))
+          metadata['sha256'] = actual_sha
+          # Downloaded bytes match the pinned ios.ipa exactly. Copy within R2 to
+          # avoid a second large upload and preserve the original until commit.
+          result = s3.copy_object(Bucket='sky', Key='sky.ipa',
+                                  CopySource={'Bucket': 'sky', 'Key': 'ios.ipa'},
+                                  CopySourceIfMatch=expected_source_etag,
+                                  MetadataDirective='REPLACE', Metadata=metadata,
+                                  ContentType='application/octet-stream',
+                                  ContentDisposition='attachment; filename="sky.ipa"',
+                                  CacheControl='private, no-store, no-cache, max-age=0, must-revalidate')
+          final = s3.head_object(Bucket='sky', Key='sky.ipa')
+          if final['ContentLength'] != expected_size or final.get('Metadata', {}).get('sha256') != actual_sha:
+              raise SystemExit('Replacement committed but final size/hash metadata verification failed')
+          if final['ETag'] != result['CopyObjectResult']['ETag']:
+              raise SystemExit('sky.ipa changed after replacement')
+          report = {'replaced': 'sky.ipa', 'bytes': final['ContentLength'], 'etag': final['ETag'],
+                    'sha256': actual_sha, 'bundleId': expected_bundle,
+                    'build': str(info['CFBundleVersion']), 'otherFilesChanged': False}
+          print(json.dumps(report), flush=True)
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as summary:
+              summary.write('## sky.ipa replaced and verified\n\n```json\n' + json.dumps(report, indent=2) + '\n```\n')
+          package_path.unlink()
+          PY
