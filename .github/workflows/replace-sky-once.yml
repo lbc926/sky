@@ -36,6 +36,7 @@ jobs:
           from pathlib import Path
           from urllib.parse import urlsplit
           from zipfile import ZipFile
+          from concurrent.futures import ThreadPoolExecutor, as_completed
 
           import boto3
           from botocore.config import Config
@@ -97,24 +98,45 @@ jobs:
               raise SystemExit('R2 sky.ipa was updated by another client; refusing to overwrite it')
 
           def protect_destination(request, **kwargs):
-              request.headers['cf-copy-destination-if-match'] = expected_target_etag
+              request.headers['If-Match'] = expected_target_etag
 
-          s3.meta.events.register('before-sign.s3.CopyObject', protect_destination)
+          s3.meta.events.register('before-sign.s3.CompleteMultipartUpload', protect_destination)
           metadata = dict(target.get('Metadata', {}))
           metadata['sha256'] = actual_sha
-          # Downloaded bytes match the pinned ios.ipa exactly. Copy within R2 to
-          # avoid a second large upload and preserve the original until commit.
-          result = s3.copy_object(Bucket='sky', Key='sky.ipa',
-                                  CopySource={'Bucket': 'sky', 'Key': 'ios.ipa'},
-                                  CopySourceIfMatch=expected_source_etag,
-                                  MetadataDirective='REPLACE', Metadata=metadata,
-                                  ContentType='application/octet-stream',
-                                  ContentDisposition='attachment; filename="sky.ipa"',
-                                  CacheControl='private, no-store, no-cache, max-age=0, must-revalidate')
+          # Bound each server-side copy request to 64 MiB. A single 2.3 GB
+          # CopyObject timed out; three concurrent parts avoid that timeout.
+          created = s3.create_multipart_upload(Bucket='sky', Key='sky.ipa', Metadata=metadata,
+                        ContentType='application/octet-stream',
+                        ContentDisposition='attachment; filename="sky.ipa"',
+                        CacheControl='private, no-store, no-cache, max-age=0, must-revalidate')
+          upload_id = created['UploadId']
+          part_size = 64 * 1024 * 1024
+          def copy_part(number):
+              start = (number - 1) * part_size
+              end = min(expected_size - 1, start + part_size - 1)
+              copied = s3.upload_part_copy(Bucket='sky', Key='sky.ipa', UploadId=upload_id,
+                          PartNumber=number, CopySource={'Bucket':'sky','Key':'ios.ipa'},
+                          CopySourceIfMatch=expected_source_etag, CopySourceRange=f'bytes={start}-{end}')
+              return {'PartNumber':number,'ETag':copied['CopyPartResult']['ETag']}
+          try:
+              count = (expected_size + part_size - 1) // part_size
+              parts = []
+              with ThreadPoolExecutor(max_workers=3) as pool:
+                  for completed in as_completed([pool.submit(copy_part, number) for number in range(1, count + 1)]):
+                      parts.append(completed.result())
+                      print(f'Copied part {len(parts)}/{count}', flush=True)
+              result = s3.complete_multipart_upload(Bucket='sky', Key='sky.ipa', UploadId=upload_id,
+                         MultipartUpload={'Parts':sorted(parts,key=lambda part:part['PartNumber'])})
+          except BaseException:
+              try:
+                  s3.abort_multipart_upload(Bucket='sky',Key='sky.ipa',UploadId=upload_id)
+              except Exception:
+                  pass
+              raise
           final = s3.head_object(Bucket='sky', Key='sky.ipa')
           if final['ContentLength'] != expected_size or final.get('Metadata', {}).get('sha256') != actual_sha:
               raise SystemExit('Replacement committed but final size/hash metadata verification failed')
-          if final['ETag'] != result['CopyObjectResult']['ETag']:
+          if final['ETag'] != result['ETag']:
               raise SystemExit('sky.ipa changed after replacement')
           report = {'replaced': 'sky.ipa', 'bytes': final['ContentLength'], 'etag': final['ETag'],
                     'sha256': actual_sha, 'bundleId': expected_bundle,
