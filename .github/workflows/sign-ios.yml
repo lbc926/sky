@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       ipa_url:
-        description: Source IPA URL
-        required: true
-        default: https://sqi.pages.dev/ios.ipa
+        description: Compatibility input only; signing always uses the newest R2 input IPA
+        required: false
+        default: ''
       sky_server_hostname:
         description: SkyServerHostname override (leave blank to preserve source value)
         required: false
@@ -70,6 +70,7 @@ jobs:
       CERT_ARCHIVE: aa1122.zip
       DYLIB_FILE: 空内容永久关闭版.dylib
       OUTPUT_IPA: ios.ipa
+      EXPECTED_BUNDLE_ID: com.tgc.sky.ios
       ZSIGN_COMMIT: e803f870dc686e6161d00d9b22c425b8acdfacee
       ZSIGN_BIN: ${{ github.workspace }}/.tools/zsign
       R2_PUBLIC_BASE: https://pub-1b3cd0ceef4949aba92604ef86a1dd04.r2.dev
@@ -85,6 +86,7 @@ jobs:
           rm -rf \
             "$GITHUB_WORKSPACE/unpack" \
             "$GITHUB_WORKSPACE/source.ipa" \
+            "$GITHUB_WORKSPACE/source.ipa.part" \
             "$GITHUB_WORKSPACE/ios.ipa" \
             "$GITHUB_WORKSPACE/ios.ipa.sha256" \
             "$GITHUB_WORKSPACE/ios.plist" \
@@ -103,6 +105,44 @@ jobs:
           fi
           echo "Runner workspace is clean."
           df -h "$GITHUB_WORKSPACE"
+
+      - name: Download and extract source IPA
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET_NAME: sky
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/r2_signing_source.py
+
+          rm -rf unpack
+          mkdir unpack
+          ditto -x -k source.ipa unpack
+          rm -f source.ipa
+
+          APP_PATH="$(find unpack/Payload -maxdepth 2 -type d -name '*.app' -print -quit)"
+          test -n "$APP_PATH"
+          INFO_PLIST="$APP_PATH/Info.plist"
+          test -f "$INFO_PLIST"
+          EXECUTABLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INFO_PLIST")"
+          EXECUTABLE_PATH="$APP_PATH/$EXECUTABLE_NAME"
+          test -f "$EXECUTABLE_PATH"
+
+          if otool -l "$EXECUTABLE_PATH" | awk '$1 == "cryptid" && $2 != 0 { encrypted = 1 } END { exit encrypted ? 0 : 1 }'; then
+            echo '::error::Source IPA executable is encrypted (cryptid != 0). Re-signing an encrypted App Store binary causes an immediate launch crash.'
+            exit 1
+          fi
+          echo "Source executable is decrypted (all cryptid values are 0)."
+
+          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+          echo "INFO_PLIST=$INFO_PLIST" >> "$GITHUB_ENV"
+          echo "EXECUTABLE_NAME=$EXECUTABLE_NAME" >> "$GITHUB_ENV"
+          echo "EXECUTABLE_PATH=$EXECUTABLE_PATH" >> "$GITHUB_ENV"
+          echo "App: $APP_PATH"
+          echo "Executable: $EXECUTABLE_NAME"
 
       - name: Clean stale R2 multipart uploads
         env:
@@ -163,59 +203,6 @@ jobs:
           set -euo pipefail
           test -x "$ZSIGN_BIN"
           "$ZSIGN_BIN" --version
-
-      - name: Download and extract source IPA
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "$IPA_URL" == *\?* ]]; then
-            DOWNLOAD_URL="${IPA_URL}&t=$(date +%s)"
-          else
-            DOWNLOAD_URL="${IPA_URL}?t=$(date +%s)"
-          fi
-          echo "Downloading source IPA from: $IPA_URL"
-          curl --fail --location \
-            --retry 5 --retry-all-errors --retry-delay 3 \
-            --connect-timeout 30 \
-            -H 'Cache-Control: no-cache' \
-            "$DOWNLOAD_URL" \
-            --output source.ipa
-
-          python3 - <<'PY'
-          from pathlib import Path
-          ipa = Path("source.ipa")
-          with ipa.open("rb") as handle:
-              magic = handle.read(4)
-          if ipa.stat().st_size <= 0 or magic != b"PK\x03\x04":
-              raise SystemExit("Downloaded file is not a valid non-empty IPA/ZIP")
-          print(f"Downloaded {ipa.stat().st_size} bytes")
-          PY
-
-          rm -rf unpack
-          mkdir unpack
-          ditto -x -k source.ipa unpack
-          rm -f source.ipa
-
-          APP_PATH="$(find unpack/Payload -maxdepth 2 -type d -name '*.app' -print -quit)"
-          test -n "$APP_PATH"
-          INFO_PLIST="$APP_PATH/Info.plist"
-          test -f "$INFO_PLIST"
-          EXECUTABLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INFO_PLIST")"
-          EXECUTABLE_PATH="$APP_PATH/$EXECUTABLE_NAME"
-          test -f "$EXECUTABLE_PATH"
-
-          if otool -l "$EXECUTABLE_PATH" | awk '$1 == "cryptid" && $2 != 0 { encrypted = 1 } END { exit encrypted ? 0 : 1 }'; then
-            echo '::error::Source IPA executable is encrypted (cryptid != 0). Re-signing an encrypted App Store binary causes an immediate launch crash.'
-            exit 1
-          fi
-          echo "Source executable is decrypted (all cryptid values are 0)."
-
-          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
-          echo "INFO_PLIST=$INFO_PLIST" >> "$GITHUB_ENV"
-          echo "EXECUTABLE_NAME=$EXECUTABLE_NAME" >> "$GITHUB_ENV"
-          echo "EXECUTABLE_PATH=$EXECUTABLE_PATH" >> "$GITHUB_ENV"
-          echo "App: $APP_PATH"
-          echo "Executable: $EXECUTABLE_NAME"
 
       - name: Modify Info.plist and patch executable
         shell: bash
@@ -552,7 +539,8 @@ jobs:
           {
             echo '## Signed IPA'
             echo
-            echo "- Source: $IPA_URL"
+            echo "- Source: R2 / ${SOURCE_R2_KEY} (${SOURCE_R2_SIZE} bytes)"
+            echo "- Source ETag: ${SOURCE_R2_ETAG}"
             if [[ -n "$SKY_SERVER_HOSTNAME" ]]; then
               echo "- SkyServerHostname: \`$SKY_SERVER_HOSTNAME\`"
             else
