@@ -88,6 +88,7 @@ jobs:
             "$GITHUB_WORKSPACE/ios.ipa" \
             "$GITHUB_WORKSPACE/ios.ipa.sha256" \
             "$GITHUB_WORKSPACE/ios.plist" \
+            "$GITHUB_WORKSPACE/com.tgc.sky.ios.plist" \
             "$GITHUB_WORKSPACE/signing-material" \
             "$GITHUB_WORKSPACE/profile.plist" \
             "$GITHUB_WORKSPACE/signed-entitlements.plist" \
@@ -595,11 +596,29 @@ jobs:
           import plistlib
           from pathlib import Path
           from urllib.parse import quote
+          from zipfile import ZipFile
 
-          info_path = Path(os.environ["INFO_PLIST"])
-          with info_path.open("rb") as handle:
-              info = plistlib.load(handle)
+          manifest_path = Path("com.tgc.sky.ios.plist")
+          legacy_path = Path("ios.plist")
+          # Never publish a stale local manifest if the source is not Sky.
+          manifest_path.unlink(missing_ok=True)
+          legacy_path.unlink(missing_ok=True)
           ipa_path = Path(os.environ["OUTPUT_IPA"])
+          with ZipFile(ipa_path) as archive:
+              info_paths = [
+                  name for name in archive.namelist()
+                  if name.startswith("Payload/")
+                  and name.count("/") == 2
+                  and name.endswith(".app/Info.plist")
+              ]
+              if len(info_paths) != 1:
+                  raise SystemExit(f"Expected one signed app Info.plist, found {len(info_paths)}")
+              info = plistlib.loads(archive.read(info_paths[0]))
+          bundle_id = str(info.get("CFBundleIdentifier") or "").strip()
+          if bundle_id != "com.tgc.sky.ios":
+              print(f"Skipping Sky install manifest for bundle: {bundle_id or 'missing'}")
+              raise SystemExit(0)
+
           digest_state = hashlib.sha256()
           with ipa_path.open("rb") as handle:
               for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
@@ -616,25 +635,36 @@ jobs:
                       {"kind": "full-size-image", "needs-shine": False, "url": icon_url},
                   ],
                   "metadata": {
-                      "bundle-identifier": str(info.get("CFBundleIdentifier", "com.tgc.sky.ios")),
+                      "bundle-identifier": bundle_id,
                       "bundle-version": str(info.get("CFBundleVersion") or info.get("CFBundleShortVersionString") or "1"),
                       "kind": "software",
-                      "subtitle": str(info.get("CFBundleIdentifier", "com.tgc.sky.ios")),
+                      "subtitle": bundle_id,
                       "title": str(info.get("CFBundleDisplayName") or info.get("CFBundleName") or "Sky"),
                   },
               }],
           }
-          with Path("ios.plist").open("wb") as handle:
-              plistlib.dump(manifest, handle, fmt=plistlib.FMT_XML, sort_keys=False)
-          print(f"Generated ios.plist for SHA-256 {digest}")
+          payload = plistlib.dumps(manifest, fmt=plistlib.FMT_XML, sort_keys=False)
+          manifest_path.write_bytes(payload)
+          # Preserve existing installation URLs while publishing the package-keyed manifest.
+          legacy_path.write_bytes(payload)
+          print(f"Generated {manifest_path.name} for SHA-256 {digest}")
           PY
 
-          aws s3 cp ios.plist "s3://${R2_BUCKET_NAME}/ios.plist" \
-            --endpoint-url "$R2_ENDPOINT" --no-progress \
-            --content-type application/xml \
-            --content-disposition 'inline; filename="ios.plist"' \
-            --cache-control 'private, no-store, no-cache, max-age=0, must-revalidate'
-          echo "Uploaded ios.ipa (${REMOTE_SIZE} bytes) and refreshed ios.plist" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ -s com.tgc.sky.ios.plist ]]; then
+            for manifest_key in com.tgc.sky.ios.plist ios.plist; do
+              aws s3 cp "$manifest_key" "s3://${R2_BUCKET_NAME}/${manifest_key}" \
+                --endpoint-url "$R2_ENDPOINT" --no-progress \
+                --content-type application/xml \
+                --content-disposition "inline; filename=\"${manifest_key}\"" \
+                --cache-control 'private, no-store, no-cache, max-age=0, must-revalidate'
+              MANIFEST_SIZE="$(aws s3api head-object --bucket "$R2_BUCKET_NAME" --key "$manifest_key" \
+                --endpoint-url "$R2_ENDPOINT" --query ContentLength --output text)"
+              test "$MANIFEST_SIZE" = "$(stat -f%z "$manifest_key")"
+            done
+            echo "Uploaded ios.ipa (${REMOTE_SIZE} bytes); refreshed com.tgc.sky.ios.plist and legacy ios.plist" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Uploaded ios.ipa (${REMOTE_SIZE} bytes); non-Sky bundle, existing Sky manifests left unchanged" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Clean failed R2 multipart uploads
         if: failure()
